@@ -1,0 +1,70 @@
+name: Ubuntu arm64e entry
+run-name: ubuntu ${{ inputs.race_key }}
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        required: true
+        type: string
+      race_key:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 9
+    env:
+      EXPECTED_COMMIT: ${{ inputs.source_commit }}
+    steps:
+      - name: Ten-second capacity smoke test
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import time, shutil
+          assert all(shutil.which(tool) for tool in ("clang++", "git", "ruby", "openssl", "dpkg-deb"))
+          start=time.monotonic()
+          while time.monotonic()-start < 10:
+              time.sleep(0.2)
+          print('Ten-second smoke test passed')
+          PY
+      - name: Fetch private build definition and source
+        env:
+          PRIVATE_SOURCE_ARCHIVE: ${{ secrets.PRIVATE_SOURCE_ARCHIVE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/private-source" "$RUNNER_TEMP/delivery"
+          curl --silent --show-error --fail --location --retry 2 --retry-all-errors --retry-max-time 120 --connect-timeout 20 --max-time 90 --output "$RUNNER_TEMP/source.tar.gz" "$PRIVATE_SOURCE_ARCHIVE"
+          tar -xzf "$RUNNER_TEMP/source.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/private-source"
+          rm -f "$RUNNER_TEMP/source.tar.gz"
+      - name: Execute private workflow
+        shell: bash
+        env:
+          CI: "1"
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/private-source"
+          ruby -ryaml -e 'w=YAML.load_file(ARGV[0]); s=w.fetch("jobs").fetch("build").fetch("steps"); abort "unsupported step" unless s.all?{|x| x.key?("run") && !x.key?("uses")}; File.write(ARGV[1], "set -euo pipefail\n"+s.map{|x|x.fetch("run")}.join("\n"))' .github/workflows/build.yml "$RUNNER_TEMP/private-workflow.sh"
+          bash "$RUNNER_TEMP/private-workflow.sh" > "$RUNNER_TEMP/delivery/private-build.log" 2>&1
+      - name: Seal temporary delivery
+        if: always()
+        shell: bash
+        env:
+          DELIVERY_PASSWORD: ${{ secrets.DELIVERY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/delivery"
+          tar -czf "$RUNNER_TEMP/delivery.tar.gz" -C "$RUNNER_TEMP/delivery" .
+          openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -in "$RUNNER_TEMP/delivery.tar.gz" -out "$RUNNER_TEMP/sealed-delivery.bin" -pass env:DELIVERY_PASSWORD
+          rm -rf "$RUNNER_TEMP/delivery.tar.gz" "$RUNNER_TEMP/delivery" "$RUNNER_TEMP/private-source" "$RUNNER_TEMP/private-workflow.sh"
+      - name: Temporary encrypted handoff
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: sealed-delivery
+          path: ${{ runner.temp }}/sealed-delivery.bin
+          retention-days: 1
+          if-no-files-found: error
