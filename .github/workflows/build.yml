@@ -1,26 +1,78 @@
 name: Private arm64e build entry
+run-name: race ${{ inputs.race_key }} ${{ inputs.runner }}
 on:
   workflow_dispatch:
     inputs:
       source_commit:
         required: true
         type: string
+      race_key:
+        required: true
+        type: string
       runner:
         required: true
         type: choice
-        options:
-          - macos-15
-          - macos-15-intel
+        options: [macos-15, macos-15-intel, macos-26, macos-26-intel]
 permissions:
   contents: read
+  actions: write
 jobs:
   build:
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 14
+    timeout-minutes: 15
     env:
       EXPECTED_COMMIT: ${{ inputs.source_commit }}
     steps:
+      - name: Ten-second capacity smoke test
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import time
+          start=time.monotonic()
+          while time.monotonic()-start < 10:
+              sum(range(1000))
+          print('Ten-second smoke test passed')
+          PY
+      - name: Elect first pickup and cancel other three runs
+        id: pick
+        env:
+          GH_API_TOKEN: ${{ github.token }}
+          RACE_KEY: ${{ inputs.race_key }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request as u,urllib.error
+          base='https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']
+          def call(path,method='GET'):
+              req=u.Request(base+path,method=method,headers={'Authorization':'Bearer '+os.environ['GH_API_TOKEN'],'User-Agent':'capacity-race','Accept':'application/vnd.github+json'})
+              try:
+                  with u.urlopen(req,timeout=25) as r:
+                      body=r.read()
+                      return json.loads(body) if body else None
+              except urllib.error.HTTPError as e:
+                  if method=='POST' and e.code==409:return None
+                  raise RuntimeError('Race API status '+str(e.code)) from None
+          prefix='race '+os.environ['RACE_KEY']+' '
+          runs=[r for r in call('/actions/workflows/build.yml/runs?per_page=30')['workflow_runs'] if r['display_title'].startswith(prefix)]
+          candidates=[]
+          for r in runs:
+              for j in call('/actions/runs/'+str(r['id'])+'/jobs')['jobs']:
+                  if j['status']!='queued' and j.get('started_at') and j['conclusion'] not in ('cancelled','failure'):
+                      candidates.append((j['started_at'],j['id'],r['id']))
+          candidates.sort()
+          if not candidates:raise RuntimeError('No started candidates')
+          winner=candidates[0][2]
+          mine=int(os.environ['GITHUB_RUN_ID'])==winner
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('winner='+str(mine).lower()+'\n')
+          print('Selected first pickup run',winner,'started',candidates[0][0])
+          if mine:
+              for r in runs:
+                  if r['id']!=winner and r['status'] in ('queued','in_progress','waiting'):
+                      call('/actions/runs/'+str(r['id'])+'/cancel','POST')
+                      print('Cancelled other lane',r['id'])
+          PY
       - name: Fetch private build definition and source
+        if: steps.pick.outputs.winner == 'true'
         env:
           PRIVATE_SOURCE_ARCHIVE: ${{ secrets.PRIVATE_SOURCE_ARCHIVE }}
         shell: bash
@@ -32,6 +84,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/source.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/private-source"
           rm -f "$RUNNER_TEMP/source.tar.gz"
       - name: Execute private workflow
+        if: steps.pick.outputs.winner == 'true'
         shell: bash
         env:
           CI: "1"
@@ -42,7 +95,7 @@ jobs:
           ruby -ryaml -e 'w=YAML.load_file(ARGV[0]); s=w.fetch("jobs").fetch("build").fetch("steps"); abort "unsupported step" unless s.all?{|x| x.key?("run") && !x.key?("uses")}; File.write(ARGV[1], "set -euo pipefail\n"+s.map{|x|x.fetch("run")}.join("\n"))' .github/workflows/build.yml "$RUNNER_TEMP/private-workflow.sh"
           bash "$RUNNER_TEMP/private-workflow.sh" > "$RUNNER_TEMP/delivery/private-build.log" 2>&1
       - name: Seal temporary delivery
-        if: always()
+        if: always() && steps.pick.outputs.winner == 'true'
         shell: bash
         env:
           DELIVERY_PASSWORD: ${{ secrets.DELIVERY_PASSWORD }}
@@ -53,7 +106,7 @@ jobs:
           openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 -in "$RUNNER_TEMP/delivery.tar.gz" -out "$RUNNER_TEMP/sealed-delivery.bin" -pass env:DELIVERY_PASSWORD
           rm -rf "$RUNNER_TEMP/delivery.tar.gz" "$RUNNER_TEMP/delivery" "$RUNNER_TEMP/private-source" "$RUNNER_TEMP/private-workflow.sh"
       - name: Temporary encrypted handoff
-        if: always()
+        if: always() && steps.pick.outputs.winner == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: sealed-delivery
