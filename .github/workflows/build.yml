@@ -12,7 +12,7 @@ on:
       runner:
         required: true
         type: choice
-        options: [macos-15, macos-15-intel, macos-26, macos-26-intel]
+        options: [macos-15-intel, macos-26-intel]
 permissions:
   contents: read
   actions: write
@@ -33,7 +33,7 @@ jobs:
               sum(range(1000))
           print('Ten-second smoke test passed')
           PY
-      - name: Elect first pickup and cancel other three runs
+      - name: Elect first Intel pickup and cancel the other lane
         id: pick
         env:
           GH_API_TOKEN: ${{ github.token }}
