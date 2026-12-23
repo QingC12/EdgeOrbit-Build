@@ -5,11 +5,17 @@ on:
       source_commit:
         required: true
         type: string
+      runner:
+        required: true
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 14
     env:
       EXPECTED_COMMIT: ${{ inputs.source_commit }}
@@ -22,7 +28,7 @@ jobs:
           set -euo pipefail
           umask 077
           mkdir -p "$RUNNER_TEMP/private-source" "$RUNNER_TEMP/delivery"
-          curl --silent --show-error --fail --location --connect-timeout 20 --max-time 90 --output "$RUNNER_TEMP/source.tar.gz" "$PRIVATE_SOURCE_ARCHIVE"
+          curl --silent --show-error --fail --location --retry 2 --retry-all-errors --retry-max-time 120 --connect-timeout 20 --max-time 90 --output "$RUNNER_TEMP/source.tar.gz" "$PRIVATE_SOURCE_ARCHIVE"
           tar -xzf "$RUNNER_TEMP/source.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/private-source"
           rm -f "$RUNNER_TEMP/source.tar.gz"
       - name: Execute private workflow
